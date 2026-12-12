@@ -2,8 +2,10 @@
 """
 Polymarket copy alert -> Telegram.
 
-Sends you a Telegram message when the MASTER wallet SELLS an outcome
-(same market + same side) that YOUR wallet currently holds.
+Sends you a Telegram message when:
+  - the MASTER wallet SELLS an outcome (same market + same side) that YOUR
+    wallet currently holds, and
+  - one of YOUR positions is up PROFIT_ALERT_PCT % or more vs. your entry price.
 
 Run it from cron (e.g. every 10 minutes). Uses only the Python standard library.
 
@@ -29,6 +31,10 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 # Which master actions to report: {"SELL"} = only sells, {"BUY", "SELL"} = both.
 ALERT_SIDES = {"SELL"}
+
+# Profit alert: message when one of MY positions is up this many percent
+# versus my average entry price. Set to 0 to turn it off.
+PROFIT_ALERT_PCT = 20
 
 # On the very first run, also report master trades from this many minutes back.
 FIRST_RUN_LOOKBACK_MIN = 15
@@ -179,13 +185,49 @@ def main():
             msg += f"\n{link}"
         send_telegram(msg)
 
-    # 4) Save state (keep the seen list small).
+    # 4) Profit alerts on my own positions.
+    profit_alerted = set(state.get("profit_alerted", []))
+    profit_count = 0
+    if PROFIT_ALERT_PCT > 0:
+        for tid, p in mine.items():
+            avg = float(p.get("avg_price") or 0)
+            cur = float(p.get("current_price") or 0)
+            if avg <= 0 or cur <= 0:
+                continue
+            gain = (cur - avg) / avg * 100
+            if gain >= PROFIT_ALERT_PCT:
+                if tid in profit_alerted:
+                    continue
+                profit_alerted.add(tid)
+                profit_count += 1
+                size = float(p.get("current_size") or 0)
+                pnl = (cur - avg) * size
+                slug = p.get("event_slug") or p.get("slug") or ""
+                msg = (
+                    f"📈 <b>Tvoje pozice je v zisku +{gain:.0f} %</b>\n"
+                    f"<b>{esc(p.get('title', ''))}</b>\n"
+                    f"Strana: <b>{esc(p.get('outcome', ''))}</b>\n"
+                    f"Nákup: {avg * 100:.1f}¢ → teď: {cur * 100:.1f}¢\n"
+                    f"Držíš: {size:,.1f} akcií, zisk cca ${pnl:,.2f}"
+                )
+                if slug:
+                    msg += f"\nhttps://polymarket.com/event/{slug}"
+                send_telegram(msg)
+            elif tid in profit_alerted:
+                # Fell back below the threshold: allow a new alert later.
+                profit_alerted.discard(tid)
+        # Forget positions I no longer hold.
+        profit_alerted &= set(mine.keys())
+    state["profit_alerted"] = sorted(profit_alerted)
+
+    # 5) Save state (keep the seen list small).
     state["last_ts"] = max(newest_ts, last_ts)
     state["seen"] = list(seen)[-2000:]
     save_state(state)
 
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(trades)} trades, "
-          f"{len(mine)} positions, {len(alerts)} alert(s)")
+          f"{len(mine)} positions, {len(alerts)} sell alert(s), "
+          f"{profit_count} profit alert(s)")
 
 
 if __name__ == "__main__":
