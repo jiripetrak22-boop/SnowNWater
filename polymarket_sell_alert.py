@@ -45,10 +45,12 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (polymarket-copy-alert)",
 
 
 def get_json(path, params):
+    """Call Polymarket Data API v2 and return the list inside "data"."""
     url = f"{DATA_API}{path}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode("utf-8"))
+        body = json.loads(r.read().decode("utf-8"))
+    return body.get("data", []) if isinstance(body, dict) else body
 
 
 def send_telegram(text):
@@ -88,7 +90,7 @@ def esc(s):
 
 
 def trade_key(t):
-    return f"{t.get('transactionHash', '')}|{t.get('asset', '')}|{t.get('side', '')}"
+    return f"{t.get('transaction_hash', '')}|{t.get('token_id', '')}|{t.get('side', '')}"
 
 
 # ---- Main -------------------------------------------------------------------
@@ -104,19 +106,20 @@ def main():
     last_ts = int(state.get("last_ts", now - 3600))
 
     # 1) My open positions, keyed by outcome token id ("asset").
-    positions = get_json("/positions", {"user": MY_WALLET, "sizeThreshold": 0,
-                                        "limit": 500})
+    positions = get_json("/v2/positions", {"user": MY_WALLET, "limit": 1000})
     mine = {}
     for p in positions:
-        if float(p.get("size") or 0) > 0 and p.get("asset"):
-            mine[str(p["asset"])] = p
+        if float(p.get("current_size") or 0) > 0 and p.get("token_id"):
+            mine[str(p["token_id"])] = p
 
     # 2) Master's recent trades (newest first).
-    trades = get_json("/activity", {"user": MASTER_WALLET, "type": "TRADE",
-                                    "limit": 200})
-
     # Small overlap window so trades indexed slightly late are not missed.
     since = last_ts - 120
+    params = {"user": MASTER_WALLET, "type": "TRADE", "limit": 1000,
+              "start": max(since, 2)}
+    if len(ALERT_SIDES) == 1:
+        params["side"] = next(iter(ALERT_SIDES))
+    trades = get_json("/v2/activity", params)
     newest_ts = last_ts
     alerts = []
     for t in trades:
@@ -128,7 +131,7 @@ def main():
         if key in seen:
             continue
         seen.add(key)
-        asset = str(t.get("asset", ""))
+        asset = str(t.get("token_id", ""))
         if asset in mine and str(t.get("side", "")).upper() in ALERT_SIDES:
             alerts.append((t, mine[asset]))
 
@@ -136,15 +139,16 @@ def main():
     master_left = {}
     if alerts:
         try:
-            for mp in get_json("/positions", {"user": MASTER_WALLET,
-                                              "sizeThreshold": 0, "limit": 500}):
-                master_left[str(mp.get("asset", ""))] = float(mp.get("size") or 0)
+            for mp in get_json("/v2/positions", {"user": MASTER_WALLET,
+                                                 "limit": 1000}):
+                master_left[str(mp.get("token_id", ""))] = float(
+                    mp.get("current_size") or 0)
         except Exception:
             master_left = None
 
     # 3) Notify.
     for t, p in sorted(alerts, key=lambda x: int(x[0].get("timestamp") or 0)):
-        slug = t.get("eventSlug") or t.get("slug") or ""
+        slug = t.get("event_slug") or t.get("slug") or ""
         link = f"https://polymarket.com/event/{slug}" if slug else ""
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(t["timestamp"])))
         side = str(t.get("side", "")).upper()
@@ -157,18 +161,18 @@ def main():
             f"Strana: <b>{esc(t.get('outcome', ''))}</b>\n"
             f"Jeho obchod: {sold:,.1f} akcií @ "
             f"{float(t.get('price') or 0) * 100:.1f}¢ "
-            f"(${float(t.get('usdcSize') or 0):,.2f})\n"
+            f"(${float(t.get('usdc_size') or 0):,.2f})\n"
         )
         if master_left is not None:
-            left = master_left.get(str(t.get("asset", "")), 0.0)
+            left = master_left.get(str(t.get("token_id", "")), 0.0)
             if left <= 0.01:
                 msg += "Jemu zbývá: 0 akcií (<b>prodal celou pozici</b>)\n"
             else:
                 pct = sold / (sold + left) * 100
                 msg += f"Jemu zbývá: {left:,.1f} akcií (prodal cca {pct:.0f} %)\n"
         msg += (
-            f"Ty držíš: {float(p.get('size') or 0):,.1f} akcií @ "
-            f"{float(p.get('avgPrice') or 0) * 100:.1f}¢\n"
+            f"Ty držíš: {float(p.get('current_size') or 0):,.1f} akcií @ "
+            f"{float(p.get('avg_price') or 0) * 100:.1f}¢\n"
             f"Čas: {when}"
         )
         if link:
