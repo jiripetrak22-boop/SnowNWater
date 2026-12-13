@@ -6,7 +6,9 @@ Sends you a Telegram message when:
   - the MASTER wallet SELLS an outcome (same market + same side) that YOUR
     wallet currently holds, and
   - the MASTER wallet BUYS or SELLS in a market matching TOPIC_KEYWORDS
-    (e.g. Netflix), even if you don't hold it, and
+    (e.g. Netflix), even if you don't hold it,
+  - the MASTER wallet BUYS below BIG_BUY_MAX_PRICE for more than BIG_BUY_MIN_USD,
+    and
   - one of YOUR positions is up PROFIT_ALERT_PCT % or more vs. your entry price.
 
 Run it from cron (e.g. every 10 minutes). Uses only the Python standard library.
@@ -37,6 +39,13 @@ ALERT_SIDES = {"SELL"}
 # Topic alert: message on ANY master buy or sell in markets whose title
 # contains one of these words (case-insensitive). Empty list = off.
 TOPIC_KEYWORDS = ["netflix"]
+
+# Big cheap buy alert: message when the master BUYS at a price below
+# BIG_BUY_MAX_PRICE (0.50 = 50¢) and spends more than BIG_BUY_MIN_USD in total
+# on that outcome (fills found in the same check are added together).
+# Set BIG_BUY_MIN_USD = 0 to turn it off.
+BIG_BUY_MAX_PRICE = 0.50
+BIG_BUY_MIN_USD = 180
 
 # Profit alert: message when one of MY positions is up this many percent
 # versus my average entry price. Set to 0 to turn it off.
@@ -138,6 +147,7 @@ def main():
     trades = get_json("/v2/activity", params)
     newest_ts = last_ts
     alerts = []
+    big_buys = {}  # token_id -> list of qualifying buy fills
     for t in trades:
         ts = int(t.get("timestamp") or 0)
         newest_ts = max(newest_ts, ts)
@@ -149,6 +159,9 @@ def main():
         seen.add(key)
         asset = str(t.get("token_id", ""))
         side = str(t.get("side", "")).upper()
+        if (BIG_BUY_MIN_USD > 0 and side == "BUY"
+                and 0 < float(t.get("price") or 0) < BIG_BUY_MAX_PRICE):
+            big_buys.setdefault(asset, []).append(t)
         if asset in mine and side in ALERT_SIDES:
             alerts.append((t, mine[asset], "mine"))
         elif TOPIC_KEYWORDS:
@@ -157,9 +170,17 @@ def main():
             if any(w.lower() in text for w in TOPIC_KEYWORDS):
                 alerts.append((t, mine.get(asset), "topic"))
 
+    # Keep only big buys whose total spend is above the limit.
+    big_buys = {k: v for k, v in big_buys.items()
+                if sum(float(x.get("usdc_size") or 0) for x in v) > BIG_BUY_MIN_USD}
+    # A Netflix buy that is also a big buy gets one message (the big-buy one).
+    alerts = [a for a in alerts
+              if not (a[2] == "topic" and str(a[0].get("token_id", "")) in big_buys
+                      and str(a[0].get("side", "")).upper() == "BUY")]
+
     # Master's remaining shares per outcome (to show how much he still holds).
     master_left = {}
-    if alerts:
+    if alerts or big_buys:
         try:
             for mp in get_json("/v2/positions", {"user": MASTER_WALLET,
                                                  "limit": 1000}):
@@ -212,6 +233,35 @@ def main():
             msg += f"\n{link}"
         send_telegram(msg)
 
+    # 3b) Big cheap buys.
+    for tid, fills in big_buys.items():
+        t = fills[0]
+        usd = sum(float(x.get("usdc_size") or 0) for x in fills)
+        shares = sum(float(x.get("size") or 0) for x in fills)
+        avg_px = usd / shares if shares else float(t.get("price") or 0)
+        slug = t.get("event_slug") or t.get("slug") or ""
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(
+            max(int(x.get("timestamp") or 0) for x in fills)))
+        msg = (
+            f"💰 <b>SnailEnjoyer VELKÝ NÁKUP</b> pod {BIG_BUY_MAX_PRICE * 100:.0f}¢\n"
+            f"<b>{esc(t.get('title', ''))}</b>\n"
+            f"Strana: <b>{esc(t.get('outcome', ''))}</b>\n"
+            f"Koupil: {shares:,.1f} akcií @ {avg_px * 100:.1f}¢ "
+            f"(<b>${usd:,.2f}</b>)\n"
+        )
+        if master_left:
+            msg += f"Teď drží celkem: {master_left.get(tid, 0.0):,.1f} akcií\n"
+        p = mine.get(tid)
+        if p is not None:
+            msg += (f"Ty držíš: {float(p.get('current_size') or 0):,.1f} akcií @ "
+                    f"{float(p.get('avg_price') or 0) * 100:.1f}¢\n")
+        else:
+            msg += "Ty tuto pozici nemáš\n"
+        msg += f"Čas: {when}"
+        if slug:
+            msg += f"\nhttps://polymarket.com/event/{slug}"
+        send_telegram(msg)
+
     # 4) Profit alerts on my own positions.
     profit_alerted = set(state.get("profit_alerted", []))
     profit_count = 0
@@ -254,6 +304,7 @@ def main():
 
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(trades)} trades, "
           f"{len(mine)} positions, {len(alerts)} trade alert(s), "
+          f"{len(big_buys)} big buy alert(s), "
           f"{profit_count} profit alert(s)")
 
 
