@@ -45,11 +45,34 @@ jobs:
       - name: Save state (so the same sell is not reported twice)
         if: always()
         run: |
+          F=polymarket_sell_alert_state.json
+          [ -f "$F" ] || exit 0
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git add polymarket_sell_alert_state.json || true
-          if ! git diff --cached --quiet; then
-            git commit -m "update alert state"
-            git pull --rebase -q || true
-            git push
-          fi
+          cp "$F" /tmp/local_state.json
+          # Retry a few times in case another run saved at the same moment.
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            # Merge this run's state with the latest saved one (nothing is lost).
+            python3 - "$F" /tmp/local_state.json <<'PY'
+          import json, sys
+          path, local_path = sys.argv[1], sys.argv[2]
+          def load(p):
+              try:
+                  with open(p) as f: return json.load(f)
+              except Exception: return {}
+          remote, local = load(path), load(local_path)
+          merged = dict(remote); merged.update(local)
+          merged["last_ts"] = max(int(remote.get("last_ts", 0)), int(local.get("last_ts", 0)))
+          merged["seen"] = sorted(set(remote.get("seen", [])) | set(local.get("seen", [])))[-2000:]
+          merged["profit_alerted"] = sorted(set(remote.get("profit_alerted", [])) | set(local.get("profit_alerted", [])))
+          with open(path, "w") as f: json.dump(merged, f)
+          PY
+            git add "$F"
+            git diff --cached --quiet && exit 0
+            git commit -q -m "update alert state"
+            git push -q origin HEAD:main && exit 0
+            sleep $((RANDOM % 5 + 2))
+          done
+          echo "Could not save state after 5 tries"; exit 1
