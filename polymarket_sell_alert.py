@@ -5,6 +5,8 @@ Polymarket copy alert -> Telegram.
 Sends you a Telegram message when:
   - the MASTER wallet SELLS an outcome (same market + same side) that YOUR
     wallet currently holds, and
+  - the MASTER wallet BUYS or SELLS in a market matching TOPIC_KEYWORDS
+    (e.g. Netflix), even if you don't hold it, and
   - one of YOUR positions is up PROFIT_ALERT_PCT % or more vs. your entry price.
 
 Run it from cron (e.g. every 10 minutes). Uses only the Python standard library.
@@ -32,6 +34,10 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Which master actions to report: {"SELL"} = only sells, {"BUY", "SELL"} = both.
 ALERT_SIDES = {"SELL"}
 
+# Topic alert: message on ANY master buy or sell in markets whose title
+# contains one of these words (case-insensitive). Empty list = off.
+TOPIC_KEYWORDS = ["netflix"]
+
 # Profit alert: message when one of MY positions is up this many percent
 # versus my average entry price. Set to 0 to turn it off.
 PROFIT_ALERT_PCT = 20
@@ -42,6 +48,10 @@ FIRST_RUN_LOOKBACK_MIN = 15
 # Remembers which trades were already reported (next to this script).
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "polymarket_sell_alert_state.json")
+
+# Times in messages are shown in this time zone.
+os.environ["TZ"] = "Europe/Prague"
+time.tzset()
 
 DATA_API = "https://data-api.polymarket.com"
 HEADERS = {"User-Agent": "Mozilla/5.0 (polymarket-copy-alert)",
@@ -123,7 +133,7 @@ def main():
     since = last_ts - 120
     params = {"user": MASTER_WALLET, "type": "TRADE", "limit": 1000,
               "start": max(since, 2)}
-    if len(ALERT_SIDES) == 1:
+    if len(ALERT_SIDES) == 1 and not TOPIC_KEYWORDS:
         params["side"] = next(iter(ALERT_SIDES))
     trades = get_json("/v2/activity", params)
     newest_ts = last_ts
@@ -138,8 +148,14 @@ def main():
             continue
         seen.add(key)
         asset = str(t.get("token_id", ""))
-        if asset in mine and str(t.get("side", "")).upper() in ALERT_SIDES:
-            alerts.append((t, mine[asset]))
+        side = str(t.get("side", "")).upper()
+        if asset in mine and side in ALERT_SIDES:
+            alerts.append((t, mine[asset], "mine"))
+        elif TOPIC_KEYWORDS:
+            text = " ".join(str(t.get(k) or "") for k in
+                            ("title", "slug", "event_slug")).lower()
+            if any(w.lower() in text for w in TOPIC_KEYWORDS):
+                alerts.append((t, mine.get(asset), "topic"))
 
     # Master's remaining shares per outcome (to show how much he still holds).
     master_left = {}
@@ -153,16 +169,21 @@ def main():
             master_left = None
 
     # 3) Notify.
-    for t, p in sorted(alerts, key=lambda x: int(x[0].get("timestamp") or 0)):
+    for t, p, kind in sorted(alerts, key=lambda x: int(x[0].get("timestamp") or 0)):
         slug = t.get("event_slug") or t.get("slug") or ""
         link = f"https://polymarket.com/event/{slug}" if slug else ""
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(t["timestamp"])))
         side = str(t.get("side", "")).upper()
-        icon = "🔴" if side == "SELL" else "🟢"
         action = "PRODAL" if side == "SELL" else "KOUPIL"
         sold = float(t.get("size") or 0)
+        if kind == "mine":
+            icon = "🔴" if side == "SELL" else "🟢"
+            head = f"{icon} <b>SnailEnjoyer {action}</b> tvou pozici"
+        else:
+            icon = "🎬🔴" if side == "SELL" else "🎬🟢"
+            head = f"{icon} <b>SnailEnjoyer {action}</b> (Netflix trh)"
         msg = (
-            f"{icon} <b>SnailEnjoyer {action}</b> tvou pozici\n"
+            f"{head}\n"
             f"<b>{esc(t.get('title', ''))}</b>\n"
             f"Strana: <b>{esc(t.get('outcome', ''))}</b>\n"
             f"Jeho obchod: {sold:,.1f} akcií @ "
@@ -171,16 +192,22 @@ def main():
         )
         if master_left is not None:
             left = master_left.get(str(t.get("token_id", "")), 0.0)
-            if left <= 0.01:
-                msg += "Jemu zbývá: 0 akcií (<b>prodal celou pozici</b>)\n"
+            if side == "SELL":
+                if left <= 0.01:
+                    msg += "Jemu zbývá: 0 akcií (<b>prodal celou pozici</b>)\n"
+                else:
+                    pct = sold / (sold + left) * 100
+                    msg += f"Jemu zbývá: {left:,.1f} akcií (prodal cca {pct:.0f} %)\n"
             else:
-                pct = sold / (sold + left) * 100
-                msg += f"Jemu zbývá: {left:,.1f} akcií (prodal cca {pct:.0f} %)\n"
-        msg += (
-            f"Ty držíš: {float(p.get('current_size') or 0):,.1f} akcií @ "
-            f"{float(p.get('avg_price') or 0) * 100:.1f}¢\n"
-            f"Čas: {when}"
-        )
+                msg += f"Teď drží celkem: {left:,.1f} akcií\n"
+        if p is not None:
+            msg += (
+                f"Ty držíš: {float(p.get('current_size') or 0):,.1f} akcií @ "
+                f"{float(p.get('avg_price') or 0) * 100:.1f}¢\n"
+            )
+        else:
+            msg += "Ty tuto pozici nemáš\n"
+        msg += f"Čas: {when}"
         if link:
             msg += f"\n{link}"
         send_telegram(msg)
@@ -226,7 +253,7 @@ def main():
     save_state(state)
 
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(trades)} trades, "
-          f"{len(mine)} positions, {len(alerts)} sell alert(s), "
+          f"{len(mine)} positions, {len(alerts)} trade alert(s), "
           f"{profit_count} profit alert(s)")
 
 
